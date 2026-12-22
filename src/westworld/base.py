@@ -3,7 +3,7 @@ import importlib
 import json
 import random
 import types
-from datetime import datetime
+from datetime import date, datetime
 from functools import cached_property
 from typing import Any, Awaitable, Callable, Iterable, Type, TypeVar, Union, get_args, get_origin
 
@@ -188,6 +188,14 @@ def async_retry_with_exponential_backoff(
         return wrapper
 
     return decorator
+
+
+def format_task_date(value: date) -> str:
+    """Format a date as 'Month D, YYYY' for task statements, e.g. "December 4, 2025".
+
+    %d would zero-pad the day, and %-d is not portable to Windows.
+    """
+    return f"{value.strftime('%B')} {value.day}, {value.year}"
 
 
 class UserMetadata(BaseModel):

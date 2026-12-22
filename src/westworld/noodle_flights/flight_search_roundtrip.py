@@ -13,6 +13,7 @@ from westworld.base import (
     BaseTaskConfig,
     UserMetadata,
     async_retry_with_exponential_backoff,
+    format_task_date,
     get_import_path,
 )
 from westworld.noodle_flights.answer_matching import (
@@ -764,7 +765,7 @@ def _format_date_for_display(date_str: str) -> str:
     """
     try:
         dt = datetime.strptime(date_str, "%Y-%m-%d")
-        return dt.strftime("%B %d, %Y")
+        return format_task_date(dt)
     except (ValueError, AttributeError):
         # If parsing fails, return original string
         return date_str
