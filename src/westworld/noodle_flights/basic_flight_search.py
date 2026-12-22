@@ -13,6 +13,7 @@ from westworld.base import (
     DatasetItem,
     UserMetadata,
     async_retry_with_exponential_backoff,
+    format_task_date,
     get_import_path,
 )
 
@@ -500,7 +501,7 @@ def _format_date_for_task(date_obj: datetime) -> str:
         Input:  datetime(2025, 12, 4)
         Output: "December 4, 2025"
     """
-    return date_obj.strftime("%B %d, %Y")
+    return format_task_date(date_obj)
 
 
 def _render_values(values: dict[str, Any], timezone: str, timestamp: int) -> dict[str, Any]:

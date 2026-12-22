@@ -14,6 +14,7 @@ from westworld.base import (
     BaseTaskConfig,
     UserMetadata,
     async_retry_with_exponential_backoff,
+    format_task_date,
     get_import_path,
 )
 from westworld.noodle_flights.answer_matching import (
@@ -576,9 +577,9 @@ def _evaluate_date_formula(formula_str: str, timezone: str, timestamp: int) -> d
 
 
 def _format_date_display(date_str: str) -> str:
-    """Convert YYYY-MM-DD to 'Month DD, YYYY' for display."""
+    """Convert YYYY-MM-DD to 'Month D, YYYY' for display."""
     dt = datetime.fromisoformat(date_str.replace("Z", "+00:00"))
-    return dt.strftime("%B %d, %Y")
+    return format_task_date(dt)
 
 
 def _render_values(values: dict[str, Any], timezone: str, timestamp: int) -> dict[str, Any]:
