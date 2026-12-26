@@ -137,6 +137,7 @@ class BasicCheckoutParams:
     card_ending: Optional[str] = None  # 6685, 4931, 7792
     delivery_date_text: Optional[str] = None  # "Today", "three days from now", etc.
     delivery_date_option_id: Optional[str] = None  # "free", "standard", "sameday"
+    quantity: int = 1  # The tasks ask for one order of the item already in the cart
 
     # User info from task values
     title: Optional[str] = None
@@ -589,6 +590,25 @@ def verify_billing_address(params: BasicCheckoutParams, observed: ApplicationSta
     return {"passed": len(failures) == 0, "failures": failures, "checks": checks}
 
 
+def verify_cart_quantity(params: BasicCheckoutParams, observed: ApplicationState) -> Dict[str, Any]:
+    """Verify that the number of units ordered matches the task."""
+    failures = []
+    checks = []
+
+    def add_check(name: str, expected: str, observed_val: str, passed: bool):
+        checks.append({"check": name, "expected": expected, "observed": observed_val, "passed": passed})
+        if not passed:
+            failures.append(name)
+
+    if observed.cart.items:
+        ordered = sum(item.get("quantity") or 0 for item in observed.cart.items)
+        add_check("cart_quantity_match", str(params.quantity), str(ordered), ordered == params.quantity)
+    else:
+        add_check("cart_items_missing", str(params.quantity), "no items", False)
+
+    return {"passed": len(failures) == 0, "failures": failures, "checks": checks}
+
+
 def verify_confirmation(
     params: BasicCheckoutParams, observed: ApplicationState, agent_output: Optional[AgentOutput]
 ) -> Dict[str, Any]:
@@ -801,6 +821,11 @@ def verify_basic_checkout_complete(
     billing_address_result = verify_billing_address(params, observed)
     details["billing_address"] = billing_address_result
     all_failures.extend(billing_address_result["failures"])
+
+    # Verify quantity
+    cart_quantity_result = verify_cart_quantity(params, observed)
+    details["cart_quantity"] = cart_quantity_result
+    all_failures.extend(cart_quantity_result["failures"])
 
     # Verify confirmation
     confirmation_result = verify_confirmation(params, observed, agent_output)
