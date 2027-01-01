@@ -18,6 +18,7 @@ from westworld.base import (
     async_retry_with_exponential_backoff,
     get_import_path,
 )
+from westworld.noodle_flights.answer_matching import mentioned_flight_numbers, price_mentioned
 
 
 if TYPE_CHECKING:
@@ -162,9 +163,17 @@ def get_runtime_ground_truth(task_data: Dict[str, Any], api_base_url: Optional[s
         # Check if there are flights under budget
         flights = flight_data.get("departingFlights", [])
         has_options_under_budget = check_budget_constraint(flights, budget)
+        under_budget_flights = [
+            {"flightNumber": f["flightNumber"], "priceUsd": f["priceUsd"]}
+            for f in flights
+            if f.get("flightNumber") and f.get("priceUsd", float("inf")) < budget
+        ]
+        all_flight_numbers = [f["flightNumber"] for f in flights if f.get("flightNumber")]
 
         return {
             "hasOptionsUnderBudget": has_options_under_budget,
+            "underBudgetFlights": under_budget_flights,
+            "allFlightNumbers": all_flight_numbers,
             "totalFlights": len(flights),
             "cheapestFlight": min([f.get("priceUsd", float("inf")) for f in flights]) if flights else None,
             "budget": budget,
@@ -172,6 +181,8 @@ def get_runtime_ground_truth(task_data: Dict[str, Any], api_base_url: Optional[s
     except Exception as e:
         return {
             "hasOptionsUnderBudget": False,
+            "underBudgetFlights": [],
+            "allFlightNumbers": [],
             "totalFlights": 0,
             "cheapestFlight": None,
             "budget": budget,
@@ -242,53 +253,108 @@ def location_matches_with_sophisticated_fallback(
     return False
 
 
-def verify_agent_response(
-    agent_response: str, task_id: str, task_data: Dict[str, Any], *, base_url: Optional[str] = None
-) -> VerificationResult:
-    """
-    Verify a budget flight search task by querying the simulator at runtime.
-
-    Args:
-        agent_response: The agent's response (should contain "yes" or "no")
-        task_id: The task ID
-        task_data: Task data containing origin, destination, date, and budget
-
-    Returns:
-        Verification result
-    """
-    ground_truth = get_runtime_ground_truth(task_data, base_url)
-
-    # Define exact expected phrases (case-insensitive matching)
+def _verify_agent_response(agent_response: str, ground_truth: Dict[str, Any]) -> VerificationResult:
+    """Validate an agent's budget flight response against fetched ground truth."""
     EXACT_YES_PHRASE = "yes, there is at least one option"
     EXACT_NO_PHRASE = "no options found"
 
-    # Normalize response
     normalized_response = re.sub(r"\s+", " ", agent_response.lower().strip())
 
-    # Check for exact phrases
-    yes_pattern = r"\b" + re.escape(EXACT_YES_PHRASE) + r"(?:\s*[\.!?]?\s*|$)"
-    no_pattern = r"\b" + re.escape(EXACT_NO_PHRASE) + r"(?:\s*[\.!?]?\s*|$)"
+    yes_pattern = r"\b" + re.escape(EXACT_YES_PHRASE) + r"\b"
+    no_pattern = r"\b" + re.escape(EXACT_NO_PHRASE) + r"\b"
 
     has_yes = bool(re.search(yes_pattern, normalized_response))
     has_no = bool(re.search(no_pattern, normalized_response))
 
     is_unambiguous = (has_yes or has_no) and not (has_yes and has_no)
     response_answer = has_yes
+    provided_answer = "invalid" if not is_unambiguous else ("yes" if response_answer else "no")
 
-    is_correct = is_unambiguous and response_answer == ground_truth["hasOptionsUnderBudget"]
+    if ground_truth.get("error"):
+        return VerificationResult(
+            passed=False,
+            details={
+                "expectedAnswer": None,
+                "providedAnswer": provided_answer,
+                "foundYes": has_yes,
+                "foundNo": has_no,
+                "isUnambiguous": is_unambiguous,
+                "expectedYesPhrase": EXACT_YES_PHRASE,
+                "expectedNoPhrase": EXACT_NO_PHRASE,
+                "runtimeVerification": False,
+                "totalFlights": ground_truth.get("totalFlights", 0),
+                "cheapestFlight": ground_truth.get("cheapestFlight"),
+                "budget": ground_truth.get("budget"),
+                "error": ground_truth.get("error"),
+            },
+            message=f"Could not verify agent response: {ground_truth['error']}",
+        )
 
-    expected_answer_phrase = (
-        "Yes, there is at least one option" if ground_truth["hasOptionsUnderBudget"] else "No options found"
-    )
+    has_options = ground_truth["hasOptionsUnderBudget"]
+    expected_answer_phrase = "Yes, there is at least one option" if has_options else "No options found"
+
+    flight_number_found = False
+    price_found = False
+    over_budget_mentioned: List[str] = []
+
+    if is_unambiguous and response_answer and has_options:
+        under_budget_flights = ground_truth.get("underBudgetFlights", [])
+        all_flight_numbers = ground_truth.get("allFlightNumbers", [])
+        under_budget_numbers = {f["flightNumber"] for f in under_budget_flights}
+        over_budget_numbers = set(all_flight_numbers) - under_budget_numbers
+
+        mentioned = mentioned_flight_numbers(agent_response, all_flight_numbers)
+        mentioned_under_budget = mentioned & under_budget_numbers
+        over_budget_mentioned = sorted(mentioned & over_budget_numbers)
+        matched_options = [
+            f
+            for f in under_budget_flights
+            if f["flightNumber"] in mentioned_under_budget
+            and price_mentioned(agent_response, f["priceUsd"], allow_bare=True)
+        ]
+        flight_number_found = bool(mentioned_under_budget)
+        if flight_number_found:
+            price_found = bool(matched_options)
+        else:
+            price_found = any(
+                price_mentioned(agent_response, f["priceUsd"], allow_bare=True) for f in under_budget_flights
+            )
+        is_correct = flight_number_found and price_found and not over_budget_mentioned
+    else:
+        is_correct = is_unambiguous and response_answer == has_options
+
+    if is_correct:
+        message = "Correct answer!"
+    elif not is_unambiguous:
+        message = (
+            f"Invalid response. Response must contain '{EXACT_YES_PHRASE}' "
+            f"(with flight number and price) or '{EXACT_NO_PHRASE}'."
+        )
+    elif response_answer != has_options:
+        message = "Incorrect answer."
+    else:
+        problems = []
+        if not flight_number_found and not price_found:
+            problems.append("Missing under-budget flight number and price in response.")
+        elif not flight_number_found:
+            problems.append("Missing under-budget flight number in response.")
+        elif not price_found:
+            problems.append("Missing price for the named under-budget flight in response.")
+        if over_budget_mentioned:
+            problems.append(f"Response names flights that are not under budget: {', '.join(over_budget_mentioned)}.")
+        message = " ".join(problems)
 
     return VerificationResult(
         passed=is_correct,
         details={
             "expectedAnswer": expected_answer_phrase,
-            "providedAnswer": "invalid" if not is_unambiguous else ("yes" if response_answer else "no"),
+            "providedAnswer": provided_answer,
             "foundYes": has_yes,
             "foundNo": has_no,
             "isUnambiguous": is_unambiguous,
+            "flightNumberFound": flight_number_found,
+            "priceFound": price_found,
+            "overBudgetFlightsMentioned": over_budget_mentioned,
             "expectedYesPhrase": EXACT_YES_PHRASE,
             "expectedNoPhrase": EXACT_NO_PHRASE,
             "runtimeVerification": True,
@@ -297,14 +363,33 @@ def verify_agent_response(
             "budget": ground_truth.get("budget"),
             "error": ground_truth.get("error"),
         },
-        message=(
-            "Correct answer!"
-            if is_correct
-            else f"Invalid response. Response must contain exactly '{EXACT_YES_PHRASE}' or '{EXACT_NO_PHRASE}'."
-            if not is_unambiguous
-            else "Incorrect answer."
-        ),
+        message=message,
     )
+
+
+def verify_agent_response(
+    agent_response: str, task_id: str, task_data: Dict[str, Any], *, base_url: Optional[str] = None
+) -> VerificationResult:
+    """
+    Verify a budget flight search task by querying the simulator at runtime.
+
+    When options exist under budget, the response must contain "Yes, there is at least
+    one option", name an under-budget flight with its own price (as money or a standalone
+    number), and name no over-budget simulator flights. Flight numbers and prices are
+    matched with ``answer_matching``. When no options exist under budget, the response
+    must contain "No options found". When the simulator returns an error, verification
+    fails closed for either answer.
+
+    Args:
+        agent_response: The agent's response
+        task_id: The task ID
+        task_data: Task data containing origin, destination, date, and budget
+
+    Returns:
+        Verification result
+    """
+    ground_truth = get_runtime_ground_truth(task_data, base_url)
+    return _verify_agent_response(agent_response, ground_truth)
 
 
 def verify_flight_search_budget_complete(
@@ -384,6 +469,7 @@ def verify_flight_search_budget_complete(
 
     # BUDGET VALIDATION: Query the simulator to get real flight data
     budget_info = {}
+    ground_truth: Optional[Dict[str, Any]] = None
     if params.budget is not None and params.origin and params.destination and params.date:
         try:
             task_data = {
@@ -396,15 +482,16 @@ def verify_flight_search_budget_complete(
             }
 
             ground_truth = get_runtime_ground_truth(task_data, base_url)
+            has_error = bool(ground_truth.get("error"))
 
             budget_info = {
-                "runtime_verification": True,
+                "runtime_verification": not has_error,
                 "simulator_total_flights": ground_truth.get("totalFlights", 0),
                 "simulator_cheapest_flight": ground_truth.get("cheapestFlight"),
                 "simulator_has_options_under_budget": ground_truth.get("hasOptionsUnderBudget"),
             }
 
-            if ground_truth.get("error"):
+            if has_error:
                 budget_info["simulator_error"] = ground_truth.get("error")
 
         except Exception as e:
@@ -422,26 +509,16 @@ def verify_flight_search_budget_complete(
     if len(errors) == 0 and params.budget is not None:
         if agent_response is not None:
             try:
-                if budget_info.get("runtime_verification"):
-                    agent_result = verify_agent_response(
-                        agent_response,
-                        "task",
-                        {
-                            "values": {
-                                "origin": params.origin,
-                                "destination": params.destination,
-                                "date": params.date,
-                                "budget": params.budget,
-                            }
-                        },
-                        base_url=base_url,
-                    )
+                if budget_info.get("runtime_verification") and ground_truth is not None:
+                    agent_result = _verify_agent_response(agent_response, ground_truth)
 
                     agent_validation = {
                         "agent_response": agent_response,
                         "expected_answer": agent_result.details.get("expectedAnswer"),
                         "is_correct": agent_result.passed,
                     }
+                    if not agent_result.passed:
+                        agent_validation["error"] = agent_result.message
                     agent_passed = agent_result.passed
                 else:
                     agent_validation = {
@@ -614,9 +691,10 @@ class HalluminateNoodleFlightsFlightSearchBudget(BaseMetric):
                 ground_truth=self._ground_truth,
             )
         else:
+            failure_reasons = result.details["errors"] or [result.message]
             return FinalResult(
                 score=0.0,
-                reasoning="Failed (verification): " + "; ".join(result.details["errors"]),
+                reasoning="Failed (verification): " + "; ".join(failure_reasons),
                 current_state=current_state,
                 ground_truth=self._ground_truth,
             )
